@@ -5,7 +5,8 @@ from __future__ import annotations
 from fractions import Fraction
 from typing import Any
 
-from . import db
+from . import db, diagnostics
+from .diagnostics import DiagnosticError
 from .domain import SamplingError, coerce_box_no, draw_sample, ht_estimate_rate
 
 
@@ -148,3 +149,190 @@ def estimate_from_payload(order: dict[str, Any], payload: Any) -> dict[str, Any]
         for p in order["probabilities"]
     }
     return ht_estimate_rate(observations, probs_by_box, order["n"])
+
+
+# ---------------------------------------------------------------------------
+# 诊断用例：页登记 / OCR 回报 / 索引回执 / 对账查询
+# ---------------------------------------------------------------------------
+
+def register_order_pages(conn, order_no: str, payload: Any) -> dict[str, Any]:
+    """按单号登记（或补扫换编号更新）抽中架位上的页码与当前扫描件编号。"""
+    order = get_order_or_404(conn, order_no)
+    sampled_positions = set(order["sampled_positions"])
+    n = order["n"]
+
+    if not payload.pages:
+        raise DiagnosticError("EMPTY_PAGES", "pages 登记项不能为空")
+
+    # 先做整批规范化与校验，避免半批写入
+    normalized: list[dict[str, Any]] = []
+    seen: set[tuple[int, str]] = set()
+    for idx, item in enumerate(payload.pages, start=1):
+        position = diagnostics.normalize_position(item.position, n=n)
+        page_no = diagnostics.normalize_page_no(item.page_no)
+        scan_no = diagnostics.normalize_scan_no(item.current_scan_no)
+        if position not in sampled_positions:
+            raise DiagnosticError(
+                "POSITION_NOT_SAMPLED",
+                f"架位 {position} 不在抽查单 {order_no} 发单时抽中的架位"
+                f"{sorted(sampled_positions)} 中，不能登记页码",
+                order_no=order_no,
+                position=position,
+                sampled_positions=order["sampled_positions"],
+                index=idx,
+            )
+        key = (position, page_no)
+        if key in seen:
+            raise DiagnosticError(
+                "DUPLICATE_PAGE_REGISTRATION",
+                f"同一请求中架位 {position} 页码 {page_no} 登记了多次",
+                position=position,
+                page_no=page_no,
+                index=idx,
+            )
+        seen.add(key)
+        normalized.append(
+            {"position": position, "page_no": page_no, "current_scan_no": scan_no}
+        )
+
+    results = [
+        db.upsert_order_page(conn, order_no=order_no, **item) for item in normalized
+    ]
+    created = sum(1 for r in results if r["status"] == "created")
+    updated = sum(1 for r in results if r["status"] == "updated")
+    unchanged = sum(1 for r in results if r["status"] == "unchanged")
+    return {
+        "order_no": order_no,
+        "received": len(results),
+        "created": created,
+        "updated": updated,
+        "unchanged": unchanged,
+        "pages": results,
+    }
+
+
+def report_ocr(conn, order_no: str, payload: Any) -> dict[str, Any]:
+    """登记一条 OCR 识别回报。
+
+    * 原样重报（结果号相同且架位/页码/扫描件完全一致）：幂等，只记一次；
+    * 同结果号改指别的来源：退回 422，已提交记录不被改写。
+    """
+    order = get_order_or_404(conn, order_no)
+    position = diagnostics.normalize_position(payload.position, n=order["n"])
+    page_no = diagnostics.normalize_page_no(payload.page_no)
+    scan_no = diagnostics.normalize_scan_no(payload.scan_no)
+    result_no = diagnostics.normalize_result_no(payload.result_no)
+
+    existing = db.get_ocr_report(conn, order_no, result_no)
+    if existing is not None:
+        same_source = (
+            int(existing["position"]) == position
+            and str(existing["page_no"]) == page_no
+            and str(existing["scan_no"]) == scan_no
+        )
+        if same_source:
+            return {
+                "order_no": order_no,
+                "result_no": result_no,
+                "status": "duplicate_ignored",
+                "message": "与已提交 OCR 回报完全一致，原样重报只记一次",
+                "report": {
+                    "position": position,
+                    "page_no": page_no,
+                    "scan_no": scan_no,
+                    "result_no": result_no,
+                    "reported_at": existing["reported_at"],
+                },
+            }
+        raise DiagnosticError(
+            "OCR_RESULT_SOURCE_CONFLICT",
+            f"识别结果号 {result_no} 已登记过别的来源"
+            f"（架位 {existing['position']} 页码 {existing['page_no']} "
+            f"扫描件 {existing['scan_no']}），同号改来源已退回；"
+            "如确为新识别请使用新的唯一结果号",
+            order_no=order_no,
+            result_no=result_no,
+            existing_report={
+                "position": int(existing["position"]),
+                "page_no": existing["page_no"],
+                "scan_no": existing["scan_no"],
+                "reported_at": existing["reported_at"],
+            },
+            rejected_report={
+                "position": position,
+                "page_no": page_no,
+                "scan_no": scan_no,
+            },
+        )
+
+    record = db.insert_ocr_report(
+        conn,
+        order_no=order_no,
+        result_no=result_no,
+        position=position,
+        page_no=page_no,
+        scan_no=scan_no,
+    )
+    return record
+
+
+def report_index_receipt(conn, order_no: str, payload: Any) -> dict[str, Any]:
+    """登记一条索引端回执（允许先于 OCR 回报到达）。
+
+    * 同页同序号原样重报：幂等，只记一次；
+    * 同页同序号改指另一结果号：退回 422。
+    对账时每页只采用最大序号的回执（见 :func:`diagnose_order`）。
+    """
+    order = get_order_or_404(conn, order_no)
+    position = diagnostics.normalize_position(payload.position, n=order["n"])
+    page_no = diagnostics.normalize_page_no(payload.page_no)
+    seq = diagnostics.normalize_seq(payload.seq)
+    result_no = diagnostics.normalize_result_no(payload.result_no)
+
+    existing = db.get_index_receipt(conn, order_no, position, page_no, seq)
+    if existing is not None:
+        if str(existing["result_no"]) == result_no:
+            return {
+                "order_no": order_no,
+                "position": position,
+                "page_no": page_no,
+                "seq": seq,
+                "result_no": result_no,
+                "status": "duplicate_ignored",
+                "message": "同页同序号回执完全一致，原样重报只记一次",
+                "received_at": existing["received_at"],
+            }
+        raise DiagnosticError(
+            "INDEX_RECEIPT_RESULT_CONFLICT",
+            f"架位 {position} 页码 {page_no} 序号 {seq} 已采用结果号 "
+            f"{existing['result_no']}，同页同序号改指 {result_no} 已退回；"
+            "如确为新一次索引请递增序号后再报",
+            order_no=order_no,
+            position=position,
+            page_no=page_no,
+            seq=seq,
+            existing_result_no=existing["result_no"],
+            rejected_result_no=result_no,
+        )
+
+    return db.insert_index_receipt(
+        conn,
+        order_no=order_no,
+        position=position,
+        page_no=page_no,
+        seq=seq,
+        result_no=result_no,
+    )
+
+
+def diagnose(conn, order_no: str) -> dict[str, Any]:
+    """基于同一已提交状态做只读对账，只返回有问题的页及相关编号。"""
+    order = get_order_or_404(conn, order_no)
+    result = diagnostics.diagnose_order(
+        order_no=order_no,
+        pages=db.list_order_pages(conn, order_no),
+        ocr_reports=db.list_ocr_reports(conn, order_no),
+        receipts=db.list_index_receipts(conn, order_no),
+    )
+    result["shelf_id"] = order.get("shelf_id")
+    return result

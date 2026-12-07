@@ -116,3 +116,103 @@ class EstimateIn(BaseModel):
             "observations", "audits", "results", "audit_results", "measurements"
         ),
     )
+
+
+# ---------------------------------------------------------------------------
+# 诊断 API：页登记 / OCR 回报 / 索引回执
+# ---------------------------------------------------------------------------
+
+class PageRegisterItem(BaseModel):
+    """单页登记项：抽中架位 + 页码 + 当前扫描件编号（补扫可换编号）。"""
+
+    model_config = ConfigDict(populate_by_name=True, extra="ignore")
+
+    position: int = Field(
+        ...,
+        validation_alias=AliasChoices("position", "shelf_position", "pos", "slot"),
+    )
+    page_no: Any = Field(
+        ...,
+        validation_alias=AliasChoices(
+            "page_no", "pageNo", "page", "page_number", "page_code"
+        ),
+    )
+    current_scan_no: Any = Field(
+        ...,
+        validation_alias=AliasChoices(
+            "current_scan_no", "currentScanNo", "scan_no", "scanNo",
+            "scan", "scan_number", "current_scan",
+        ),
+    )
+
+
+class PageRegisterIn(BaseModel):
+    """一批页登记（同一抽中架位可对应多个页码；原样重报幂等，换编号即更新）。"""
+
+    model_config = ConfigDict(populate_by_name=True, extra="ignore")
+
+    pages: list[PageRegisterItem] = Field(
+        ...,
+        validation_alias=AliasChoices("pages", "items", "registrations", "page_list"),
+    )
+    note: Optional[str] = Field(default=None, max_length=500)
+
+
+class OcrReportIn(BaseModel):
+    """OCR 识别回报：所读架位、页码、扫描件编号与唯一结果号。"""
+
+    model_config = ConfigDict(populate_by_name=True, extra="ignore")
+
+    position: int = Field(
+        ...,
+        validation_alias=AliasChoices("position", "shelf_position", "pos", "slot"),
+    )
+    page_no: Any = Field(
+        ...,
+        validation_alias=AliasChoices(
+            "page_no", "pageNo", "page", "page_number", "page_code"
+        ),
+    )
+    scan_no: Any = Field(
+        ...,
+        validation_alias=AliasChoices(
+            "scan_no", "scanNo", "scan", "scan_number", "scan_id"
+        ),
+    )
+    result_no: Any = Field(
+        ...,
+        validation_alias=AliasChoices(
+            "result_no", "resultNo", "result", "result_id",
+            "ocr_result_no", "ocr_result_id",
+        ),
+    )
+
+
+class IndexReceiptIn(BaseModel):
+    """索引端回执：按架位+页码报实际采用的结果号及同页序号。"""
+
+    model_config = ConfigDict(populate_by_name=True, extra="ignore")
+
+    position: int = Field(
+        ...,
+        validation_alias=AliasChoices("position", "shelf_position", "pos", "slot"),
+    )
+    page_no: Any = Field(
+        ...,
+        validation_alias=AliasChoices(
+            "page_no", "pageNo", "page", "page_number", "page_code"
+        ),
+    )
+    seq: int = Field(
+        ...,
+        validation_alias=AliasChoices(
+            "seq", "sequence", "sequence_no", "index_seq", "order", "version"
+        ),
+    )
+    result_no: Any = Field(
+        ...,
+        validation_alias=AliasChoices(
+            "result_no", "resultNo", "result", "result_id",
+            "adopted_result_no", "used_result_no",
+        ),
+    )

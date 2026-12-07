@@ -22,8 +22,17 @@ from fastapi import Depends, FastAPI, Request
 from fastapi.responses import JSONResponse
 
 from . import db, service
+from .diagnostics import DiagnosticError
 from .domain import SamplingError
-from .schemas import EstimateIn, OrderCreateIn, RosterIn, ShelfOrderIn
+from .schemas import (
+    EstimateIn,
+    IndexReceiptIn,
+    OcrReportIn,
+    OrderCreateIn,
+    PageRegisterIn,
+    RosterIn,
+    ShelfOrderIn,
+)
 
 SHELF_ID_RE = re.compile(r"^[\w.\-一-鿿]{1,64}$", re.UNICODE)
 
@@ -49,6 +58,17 @@ app = FastAPI(
 @app.exception_handler(SamplingError)
 async def sampling_error_handler(request: Request, exc: SamplingError) -> JSONResponse:
     # 扁平结构：code/message 与业务字段同时放在顶层，便于各类调用方与校验脚本取用
+    content: dict[str, Any] = {
+        "code": exc.code,
+        "message": exc.message,
+        "detail": exc.message,
+    }
+    content.update(exc.extra)
+    return JSONResponse(status_code=exc.status_code, content=content)
+
+
+@app.exception_handler(DiagnosticError)
+async def diagnostic_error_handler(request: Request, exc: DiagnosticError) -> JSONResponse:
     content: dict[str, Any] = {
         "code": exc.code,
         "message": exc.message,
@@ -321,4 +341,95 @@ def ht_estimate(
             "estimated_rate 即整架错录盒占比；value 取盒内错录率时，"
             "estimated_rate 为按入样概率加权的整架错录率估计。"
         ),
+    }
+
+
+# ---------------------------------------------------------------------------
+# 全文库检索诊断：页登记 / OCR 回报 / 索引回执 / 对账查询
+# ---------------------------------------------------------------------------
+
+@app.put(
+    "/api/sampling-orders/{order_no}/pages",
+    tags=["diagnostics"],
+    summary="按单号+抽中架位登记页码与当前扫描件编号（补扫可换编号，原样重报幂等）",
+)
+@app.post(
+    "/api/sampling-orders/{order_no}/pages",
+    tags=["diagnostics"],
+    summary="按单号+抽中架位登记页码与当前扫描件编号（补扫可换编号，原样重报幂等）",
+)
+def register_order_pages(
+    order_no: str,
+    payload: PageRegisterIn,
+    conn: sqlite3.Connection = Depends(get_conn),
+) -> dict[str, Any]:
+    result = service.register_order_pages(conn, order_no, payload)
+    return {
+        "ok": True,
+        "message": (
+            f"已登记 {result['received']} 页：新建 {result['created']}、"
+            f"补扫换编号 {result['updated']}、原样不变 {result['unchanged']}"
+        ),
+        **result,
+    }
+
+
+@app.get(
+    "/api/sampling-orders/{order_no}/pages",
+    tags=["diagnostics"],
+    summary="列出抽查单已登记的页（架位/页码/当前扫描件编号）",
+)
+def list_order_pages(
+    order_no: str, conn: sqlite3.Connection = Depends(get_conn)
+) -> dict[str, Any]:
+    service.get_order_or_404(conn, order_no)
+    pages = db.list_order_pages(conn, order_no)
+    return {"ok": True, "order_no": order_no, "count": len(pages), "pages": pages}
+
+
+@app.post(
+    "/api/sampling-orders/{order_no}/ocr-reports",
+    tags=["diagnostics"],
+    summary="上报 OCR 识别结果（架位/页码/扫描件编号/唯一结果号；原样重报只记一次，同号改来源退回）",
+)
+def report_ocr(
+    order_no: str,
+    payload: OcrReportIn,
+    conn: sqlite3.Connection = Depends(get_conn),
+) -> dict[str, Any]:
+    result = service.report_ocr(conn, order_no, payload)
+    return {"ok": True, **result}
+
+
+@app.post(
+    "/api/sampling-orders/{order_no}/index-receipts",
+    tags=["diagnostics"],
+    summary="上报索引端回执（架位/页码/采用结果号/序号；可先于 OCR 到达，同页同序号改指退回）",
+)
+def report_index_receipt(
+    order_no: str,
+    payload: IndexReceiptIn,
+    conn: sqlite3.Connection = Depends(get_conn),
+) -> dict[str, Any]:
+    result = service.report_index_receipt(conn, order_no, payload)
+    return {"ok": True, **result}
+
+
+@app.get(
+    "/api/sampling-orders/{order_no}/diagnostics",
+    tags=["diagnostics"],
+    summary="对账诊断：只列有问题的页及相关编号，区分四类问题并给出补跑 OCR / 重建索引建议",
+)
+def get_diagnostics(
+    order_no: str, conn: sqlite3.Connection = Depends(get_conn)
+) -> dict[str, Any]:
+    result = service.diagnose(conn, order_no)
+    return {
+        "ok": True,
+        "message": (
+            f"共登记 {result['registered_pages']} 页，发现 {result['problem_count']} 个问题页"
+            f"（其中 {result['summary']['pending_pages']} 页等待回报、先保留疑点），"
+            f"健康页 {result['healthy_pages']} 个未列出"
+        ),
+        **result,
     }

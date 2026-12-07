@@ -55,6 +55,49 @@ CREATE TABLE IF NOT EXISTS sampling_orders (
 
 CREATE INDEX IF NOT EXISTS idx_orders_shelf ON sampling_orders(shelf_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_orders_created ON sampling_orders(created_at);
+
+-- 抽查单诊断：发单时抽中的架位 -> 登记页码与“当前扫描件编号”（补扫后可换编号）
+CREATE TABLE IF NOT EXISTS order_pages (
+    order_no        TEXT NOT NULL,
+    position        INTEGER NOT NULL,   -- 架位（发单快照中的 1-based 摆放位）
+    page_no         TEXT NOT NULL,       -- 登记页码（字符串化，保留前导零等原样写法）
+    current_scan_no TEXT NOT NULL,       -- 当前扫描件编号，补扫重扫后可被覆盖更新
+    registered_at   TEXT NOT NULL,
+    updated_at      TEXT NOT NULL,
+    PRIMARY KEY (order_no, position, page_no),
+    FOREIGN KEY (order_no) REFERENCES sampling_orders(order_no)
+);
+
+CREATE INDEX IF NOT EXISTS idx_order_pages_order ON order_pages(order_no, position, page_no);
+
+-- OCR 识别回报：同一抽查单内结果号唯一；原样重报只记一次，同号改来源由服务层退回
+CREATE TABLE IF NOT EXISTS ocr_reports (
+    order_no    TEXT NOT NULL,
+    result_no   TEXT NOT NULL,           -- 唯一识别结果号（单号内唯一）
+    position    INTEGER NOT NULL,        -- 所读架位
+    page_no     TEXT NOT NULL,           -- 所读页码
+    scan_no     TEXT NOT NULL,           -- 识别时使用的扫描件编号
+    reported_at TEXT NOT NULL,
+    PRIMARY KEY (order_no, result_no),
+    FOREIGN KEY (order_no) REFERENCES sampling_orders(order_no)
+);
+
+CREATE INDEX IF NOT EXISTS idx_ocr_page ON ocr_reports(order_no, position, page_no);
+CREATE INDEX IF NOT EXISTS idx_ocr_result ON ocr_reports(order_no, result_no);
+
+-- 索引端回执：按架位+页码报实际采用的结果号与序号；允许先于 OCR 回报到达
+CREATE TABLE IF NOT EXISTS index_receipts (
+    order_no    TEXT NOT NULL,
+    position    INTEGER NOT NULL,
+    page_no     TEXT NOT NULL,
+    seq         INTEGER NOT NULL,        -- 同页回执序号，对账采用每页最大序号
+    result_no   TEXT NOT NULL,           -- 该序号实际采用的 OCR 结果号
+    received_at TEXT NOT NULL,
+    PRIMARY KEY (order_no, position, page_no, seq),
+    FOREIGN KEY (order_no) REFERENCES sampling_orders(order_no)
+);
+
+CREATE INDEX IF NOT EXISTS idx_receipts_page ON index_receipts(order_no, position, page_no);
 """
 
 
@@ -285,3 +328,154 @@ def list_orders(
             (limit,),
         ).fetchall()
     return [_row_to_order(r) for r in rows]
+
+
+# ---------------------------------------------------------------------------
+# 抽查单诊断：页登记 / OCR 回报 / 索引回执
+# ---------------------------------------------------------------------------
+
+def upsert_order_page(
+    conn: sqlite3.Connection,
+    *,
+    order_no: str,
+    position: int,
+    page_no: str,
+    current_scan_no: str,
+) -> dict[str, Any]:
+    """登记（或补扫换编号更新）一页。返回含 status=created/updated/unchanged 的记录。"""
+    ts = now_iso()
+    row = conn.execute(
+        "SELECT current_scan_no, registered_at FROM order_pages "
+        "WHERE order_no = ? AND position = ? AND page_no = ?",
+        (order_no, position, page_no),
+    ).fetchone()
+    if row is None:
+        conn.execute(
+            "INSERT INTO order_pages(order_no, position, page_no, current_scan_no, "
+            "registered_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
+            (order_no, position, page_no, current_scan_no, ts, ts),
+        )
+        status = "created"
+        registered_at = ts
+    elif row["current_scan_no"] == current_scan_no:
+        # 原样重报：保持已提交状态不变
+        status = "unchanged"
+        registered_at = row["registered_at"]
+    else:
+        # 补扫换编号：仅更新当前扫描件编号与更新时间
+        conn.execute(
+            "UPDATE order_pages SET current_scan_no = ?, updated_at = ? "
+            "WHERE order_no = ? AND position = ? AND page_no = ?",
+            (current_scan_no, ts, order_no, position, page_no),
+        )
+        status = "updated"
+        registered_at = row["registered_at"]
+    return {
+        "order_no": order_no,
+        "position": position,
+        "page_no": page_no,
+        "current_scan_no": current_scan_no,
+        "status": status,
+        "registered_at": registered_at,
+        "updated_at": ts,
+    }
+
+
+def list_order_pages(conn: sqlite3.Connection, order_no: str) -> list[dict[str, Any]]:
+    rows = conn.execute(
+        "SELECT * FROM order_pages WHERE order_no = ? "
+        "ORDER BY position, page_no, rowid",
+        (order_no,),
+    ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def get_ocr_report(
+    conn: sqlite3.Connection, order_no: str, result_no: str
+) -> dict[str, Any] | None:
+    row = conn.execute(
+        "SELECT * FROM ocr_reports WHERE order_no = ? AND result_no = ?",
+        (order_no, result_no),
+    ).fetchone()
+    return dict(row) if row is not None else None
+
+
+def insert_ocr_report(
+    conn: sqlite3.Connection,
+    *,
+    order_no: str,
+    result_no: str,
+    position: int,
+    page_no: str,
+    scan_no: str,
+) -> dict[str, Any]:
+    ts = now_iso()
+    conn.execute(
+        "INSERT INTO ocr_reports(order_no, result_no, position, page_no, scan_no, reported_at) "
+        "VALUES (?, ?, ?, ?, ?, ?)",
+        (order_no, result_no, position, page_no, scan_no, ts),
+    )
+    return {
+        "order_no": order_no,
+        "result_no": result_no,
+        "position": position,
+        "page_no": page_no,
+        "scan_no": scan_no,
+        "reported_at": ts,
+        "status": "recorded",
+    }
+
+
+def list_ocr_reports(conn: sqlite3.Connection, order_no: str) -> list[dict[str, Any]]:
+    rows = conn.execute(
+        "SELECT * FROM ocr_reports WHERE order_no = ? "
+        "ORDER BY position, page_no, result_no, rowid",
+        (order_no,),
+    ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def get_index_receipt(
+    conn: sqlite3.Connection, order_no: str, position: int, page_no: str, seq: int
+) -> dict[str, Any] | None:
+    row = conn.execute(
+        "SELECT * FROM index_receipts "
+        "WHERE order_no = ? AND position = ? AND page_no = ? AND seq = ?",
+        (order_no, position, page_no, seq),
+    ).fetchone()
+    return dict(row) if row is not None else None
+
+
+def insert_index_receipt(
+    conn: sqlite3.Connection,
+    *,
+    order_no: str,
+    position: int,
+    page_no: str,
+    seq: int,
+    result_no: str,
+) -> dict[str, Any]:
+    ts = now_iso()
+    conn.execute(
+        "INSERT INTO index_receipts(order_no, position, page_no, seq, result_no, received_at) "
+        "VALUES (?, ?, ?, ?, ?, ?)",
+        (order_no, position, page_no, seq, result_no, ts),
+    )
+    return {
+        "order_no": order_no,
+        "position": position,
+        "page_no": page_no,
+        "seq": seq,
+        "result_no": result_no,
+        "received_at": ts,
+        "status": "recorded",
+    }
+
+
+def list_index_receipts(conn: sqlite3.Connection, order_no: str) -> list[dict[str, Any]]:
+    rows = conn.execute(
+        "SELECT * FROM index_receipts WHERE order_no = ? "
+        "ORDER BY position, page_no, seq, rowid",
+        (order_no,),
+    ).fetchall()
+    return [dict(r) for r in rows]
